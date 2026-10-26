@@ -1,0 +1,1450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <title>Interactive resistance maps</title>
+
+  <script src="https://cdn.plot.ly/plotly-4.1.1.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 20px;
+      background: #f5f7fa;
+      color: #172033;
+      font-family: system-ui, sans-serif;
+    }
+
+    main {
+      max-width: 1500px;
+      margin: auto;
+    }
+
+    h1 {
+      margin-bottom: 8px;
+      font-size: 1.7rem;
+    }
+
+    .description {
+      color: #526074;
+      line-height: 1.5;
+    }
+
+    .plot-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 16px;
+    }
+
+    .plot {
+      width: 100%;
+      height: 420px;
+      min-width: 0;
+      background: white;
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 0 2px 8px #0000000d;
+    }
+
+    fieldset {
+      margin: 18px 0 0;
+      padding: 16px;
+      border: 1px solid #d5dce6;
+      border-radius: 10px;
+      background: white;
+
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    legend {
+      padding: 0 8px;
+      font-weight: 600;
+    }
+
+    .slider-group {
+      display: flex;
+      align-items: center;
+      flex: 1 1 350px;
+      gap: 12px;
+    }
+
+    #density-slider {
+      flex: 1;
+      min-width: 120px;
+    }
+
+    input[type="number"] {
+      width: 150px;
+      padding: 8px;
+      border: 1px solid #bbc6d5;
+      border-radius: 5px;
+      font-size: 1rem;
+    }
+
+    button {
+      padding: 10px 16px;
+      border: none;
+      border-radius: 6px;
+      background: #215bd7;
+      color: white;
+      cursor: pointer;
+      font-size: 0.95rem;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: wait;
+    }
+
+    #status {
+      min-height: 25px;
+      margin: 12px 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: #526074;
+    }
+
+    #downloads {
+      margin-top: 18px;
+      font-size: 0.9rem;
+    }
+
+    #downloads a {
+      display: inline-block;
+      margin: 0 18px 8px 0;
+    }
+
+    .note {
+      color: #526074;
+      font-size: 0.9rem;
+      line-height: 1.5;
+    }
+
+    @media (max-width: 850px) {
+      body {
+        padding: 10px;
+      }
+
+      .plot-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .plot {
+        height: 380px;
+      }
+    }
+  </style>
+</head>
+
+<body>
+<main>
+  <h1>DC resistance: maps and fixed-density cuts</h1>
+
+  <p class="description">
+    Select a density using the slider, numeric input, or a map cell.
+    Longitudinal and transverse resistance cuts update together.
+  </p>
+
+  <div id="status" role="status" aria-live="polite">
+    Loading plotting libraries and HDF5 reader…
+  </div>
+
+  <div id="maps" class="plot-grid"></div>
+  <div id="cuts" class="plot-grid"></div>
+
+  <fieldset id="controls" disabled>
+    <legend>Density selection</legend>
+
+    <div class="slider-group">
+      <label for="density-slider">n</label>
+      <input
+        id="density-slider"
+        type="range"
+        step="any"
+        aria-label="Carrier density"
+      >
+    </div>
+
+    <label>
+      Enter n:
+      <input
+        id="density-number"
+        type="number"
+        step="any"
+        aria-label="Enter carrier density"
+      >
+    </label>
+
+    <span id="density-unit"></span>
+
+    <button id="save-cuts" type="button">
+      Save cuts (.zip)
+    </button>
+  </fieldset>
+
+  <p class="note">
+    Click a map cell to select its stored density.
+    At intermediate densities, both conductivity components are
+    interpolated between adjacent valid samples before tensor inversion.
+    Missing data are not interpolated across.
+    Singular or numerically nonfinite inversions are shown as gaps.
+  </p>
+
+  <p id="conversion-note" class="note"></p>
+
+  <div id="downloads"></div>
+</main>
+
+<script type="module">
+
+// ============================================================================
+// 1. USER CONFIGURATION
+// ============================================================================
+
+const CONFIG = {
+  // Paths are relative to resistance.html.
+  BASE_DIR: "./",
+
+  OUTPUT_DIR_PREFIX: "conductivity_results",
+  RESULTS_FILENAME: "conductivity_n_B.h5",
+
+  INITIAL_DENSITY: null,
+
+  B_WINDOW: null,              // Example: [0.0, 0.2]
+  N_WINDOW: null,              // Example: [0.2, 1.8]
+
+  // "ohm" or "h/e^2".
+  OUTPUT_UNIT: "ohm",
+
+  // Ideal Hall-bar longitudinal geometry factor.
+  // 1 -> longitudinal sheet resistance.
+  // For a rectangular Hall bar: voltage-probe separation / channel width.
+  L_OVER_W: 1.0,
+
+  // -1 -> rho_xy = -sigma_xy / (sigma_xx^2 + sigma_xy^2)
+  //       for sigma = [[sigma_xx, sigma_xy], [-sigma_xy, sigma_xx]].
+  // +1 -> opposite transverse polarity (rho_yx for that tensor).
+  HALL_SIGN: -1,
+
+  // Optional conversion override:
+  // sheet conductance in siemens = stored conductivity * this factor.
+  //
+  // null -> recognize "e^2/h", "S", "mS", "uS", etc.
+  // Do not use bulk conductivity (S/m) without first converting it
+  // to sheet conductance using the conducting-layer thickness.
+  SHEET_CONDUCTIVITY_TO_SI: null,
+
+  // Resistance color limits, in OUTPUT_UNIT.
+  // null -> percentile-based automatic scaling.
+  XX_VLIMIT: null,
+  SYMMETRIC_VLIMIT: null,
+  PLOT_PERCENTILE: 99.0,
+
+  EXPORT_WIDTH: 900,
+  EXPORT_HEIGHT: 600,
+  EXPORT_SCALE: 2
+};
+
+
+// ============================================================================
+// 2. CONSTANTS AND APPLICATION STATE
+// ============================================================================
+
+// SI defining constants.
+const PLANCK = 6.62607015e-34;
+const ELEMENTARY_CHARGE = 1.602176634e-19;
+const R_K = PLANCK / (ELEMENTARY_CHARGE * ELEMENTARY_CHARGE);
+
+const status = document.getElementById("status");
+const controls = document.getElementById("controls");
+const slider = document.getElementById("density-slider");
+const numberInput = document.getElementById("density-number");
+
+const sources = [];
+const datasets = [];
+
+let model;
+let resistanceFactor;
+
+let nMin;
+let nMax;
+let selectedDensity;
+
+let requestedDensity = null;
+let renderJob = null;
+let saving = false;
+
+const plotConfig = {
+  responsive: true,
+  displaylogo: false,
+  scrollZoom: true
+};
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function setStatus(message) {
+  status.style.color = "#526074";
+  status.textContent = message;
+}
+
+function showError(error) {
+  console.error(error);
+  status.style.color = "#b42318";
+  status.textContent = `Error: ${error.message ?? error}`;
+}
+
+
+// ============================================================================
+// 3. LABELS AND HELPERS
+// ============================================================================
+
+function densityUnitLabel(unit) {
+  return {
+    "nm-2": "nm⁻²",
+    "1e11_cm-2": "10¹¹ cm⁻²",
+    "per_supercell": "electrons / supercell"
+  }[unit] ?? unit;
+}
+
+function resistanceUnitLabel() {
+  return CONFIG.OUTPUT_UNIT === "ohm" ? "Ω" : "h/e²";
+}
+
+function resistanceUnitText() {
+  return CONFIG.OUTPUT_UNIT === "ohm" ? "ohm" : "h/e^2";
+}
+
+function resistanceLabel(component) {
+  return `R<sub>${component}</sub>`;
+}
+
+function componentTitle(component) {
+  return component === "xx" ? "Longitudinal" : "Transverse";
+}
+
+function shortNumber(value) {
+  return Number(value).toPrecision(6);
+}
+
+function strictlyIncreasing(values) {
+  return values.every(
+    (value, i) =>
+      Number.isFinite(value) &&
+      (i === 0 || value > values[i - 1])
+  );
+}
+
+function centerEdges(values, singleWidth) {
+  if (values.length === 1) {
+    return [
+      values[0] - singleWidth / 2,
+      values[0] + singleWidth / 2
+    ];
+  }
+
+  const edges = new Array(values.length + 1);
+
+  edges[0] = values[0] - (values[1] - values[0]) / 2;
+
+  for (let i = 1; i < values.length; i++) {
+    edges[i] = (values[i - 1] + values[i]) / 2;
+  }
+
+  const last = values.length - 1;
+
+  edges[values.length] =
+    values[last] + (values[last] - values[last - 1]) / 2;
+
+  return edges;
+}
+
+function sameGrid(a, b) {
+  return (
+    a.length === b.length &&
+    a.every((value, i) => value === b[i])
+  );
+}
+
+function lowerBound(values, target) {
+  let left = 0;
+  let right = values.length;
+
+  while (left < right) {
+    const middle = Math.floor((left + right) / 2);
+
+    if (values[middle] < target) {
+      left = middle + 1;
+    } else {
+      right = middle;
+    }
+  }
+
+  return left;
+}
+
+function cutYRange(values) {
+  let low = Infinity;
+  let high = -Infinity;
+
+  for (const value of values) {
+    if (Number.isFinite(value)) {
+      low = Math.min(low, value);
+      high = Math.max(high, value);
+    }
+  }
+
+  if (!Number.isFinite(low)) return [-1, 1];
+
+  const padding = high > low
+    ? 0.08 * (high - low)
+    : 0.08 * Math.max(Math.abs(low), 1);
+
+  return [low - padding, high + padding];
+}
+
+
+// ============================================================================
+// 4. HDF5 READING
+// ============================================================================
+
+function readAttribute(file, name) {
+  const attribute = file.attrs[name];
+
+  assert(attribute !== undefined, `Missing HDF5 attribute: ${name}`);
+
+  let value = attribute.value;
+
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    assert(value.length === 1, `Expected scalar attribute: ${name}`);
+    value = value[0];
+  }
+
+  return String(value).replace(/\0+$/, "").trim();
+}
+
+function readDataset(file, path) {
+  const dataset = file.get(path);
+
+  assert(
+    dataset && dataset.shape !== undefined,
+    `Missing HDF5 dataset: ${path}`
+  );
+
+  const raw = dataset.value;
+
+  assert(
+    raw !== null &&
+    raw !== undefined &&
+    typeof raw[Symbol.iterator] === "function",
+    `Dataset is not a numeric array: ${path}`
+  );
+
+  return {
+    shape: Array.from(dataset.shape, Number),
+    values: Float64Array.from(raw, Number)
+  };
+}
+
+async function loadComponent(component, h5wasm, FS) {
+  const relativePath =
+    `${CONFIG.OUTPUT_DIR_PREFIX}_${component}/` +
+    CONFIG.RESULTS_FILENAME;
+
+  const baseURL = new URL(CONFIG.BASE_DIR, document.baseURI);
+  const url = new URL(relativePath, baseURL);
+
+  setStatus(`Downloading ${component} conductivity data…`);
+
+  const response = await fetch(url);
+
+  assert(
+    response.ok,
+    `Cannot load ${url.pathname}: HTTP ${response.status}`
+  );
+
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const prefix = new TextDecoder().decode(bytes.subarray(0, 100));
+
+  assert(
+    !prefix.startsWith("version https://git-lfs.github.com/spec/"),
+    `${component}: received a Git LFS pointer, not an HDF5 file.`
+  );
+
+  const filename = `/resistance_source_${component}.h5`;
+
+  FS.writeFile(filename, bytes);
+
+  let file;
+
+  try {
+    setStatus(`Reading ${component} datasets…`);
+
+    file = new h5wasm.File(filename, "r");
+
+    const storedComponent = readAttribute(file, "component");
+    const densityUnit = readAttribute(file, "density_unit");
+    const conductivityUnit = readAttribute(file, "conductivity_unit");
+
+    assert(
+      storedComponent === component,
+      `Expected component ${component}, found ${storedComponent}.`
+    );
+
+    const BData = readDataset(file, "B_T");
+    const nData = readDataset(file, "n");
+    const sigmaData = readDataset(file, `sigma/${component}`);
+    const validData = readDataset(file, "valid_density");
+
+    assert(
+      BData.shape.length === 1 &&
+      BData.values.length >= 1 &&
+      BData.shape[0] === BData.values.length,
+      `${component}: B_T must be a nonempty 1D array.`
+    );
+
+    assert(
+      nData.shape.length === 1 &&
+      nData.values.length >= 2 &&
+      nData.shape[0] === nData.values.length,
+      `${component}: n must be 1D with at least two points.`
+    );
+
+    const B = Array.from(BData.values);
+    const n = Array.from(nData.values);
+
+    assert(
+      strictlyIncreasing(B) && strictlyIncreasing(n),
+      `${component}: B_T and n must be finite and strictly increasing.`
+    );
+
+    for (const [name, dataset] of [
+      ["sigma", sigmaData],
+      ["valid_density", validData]
+    ]) {
+      assert(
+        dataset.shape.length === 2 &&
+        dataset.shape[0] === B.length &&
+        dataset.shape[1] === n.length &&
+        dataset.values.length === B.length * n.length,
+        `${component}: ${name} has an incompatible shape.`
+      );
+    }
+
+    const sigma = sigmaData.values;
+
+    for (let i = 0; i < sigma.length; i++) {
+      const valid = validData.values[i];
+
+      if (
+        !Number.isFinite(valid) ||
+        valid === 0 ||
+        !Number.isFinite(sigma[i])
+      ) {
+        sigma[i] = NaN;
+      }
+    }
+
+    const fieldIndices = B
+      .map((_, i) => i)
+      .filter(i =>
+        CONFIG.B_WINDOW === null ||
+        (
+          B[i] >= CONFIG.B_WINDOW[0] &&
+          B[i] <= CONFIG.B_WINDOW[1]
+        )
+      );
+
+    assert(
+      fieldIndices.length > 0,
+      `${component}: no fields inside B_WINDOW.`
+    );
+
+    const selectedB = fieldIndices.map(i => B[i]);
+    const selectedSigma = new Float64Array(
+      selectedB.length * n.length
+    );
+
+    fieldIndices.forEach((sourceRow, targetRow) => {
+      selectedSigma.set(
+        sigma.subarray(
+          sourceRow * n.length,
+          (sourceRow + 1) * n.length
+        ),
+        targetRow * n.length
+      );
+    });
+
+    return {
+      component,
+      source: relativePath,
+      url: url.href,
+      B: selectedB,
+      n,
+      sigma: selectedSigma,
+      densityUnit,
+      conductivityUnit
+    };
+
+  } finally {
+    try {
+      if (file) file.close();
+    } finally {
+      FS.unlink(filename);
+    }
+  }
+}
+
+
+// ============================================================================
+// 5. UNIT CONVERSION AND TENSOR INVERSION
+// ============================================================================
+
+function sheetConductivityToSI(unit) {
+  if (CONFIG.SHEET_CONDUCTIVITY_TO_SI !== null) {
+    const factor = Number(CONFIG.SHEET_CONDUCTIVITY_TO_SI);
+
+    assert(
+      Number.isFinite(factor) && factor > 0,
+      "SHEET_CONDUCTIVITY_TO_SI must be positive and finite."
+    );
+
+    return factor;
+  }
+
+  const normalized = unit
+    .replace(/\s+/g, "")
+    .replace(/[µμ]/g, "u")
+    .replace(/²/g, "^2")
+    .replace(/Ω/g, "ohm");
+
+  const factors = new Map([
+    ["e^2/h", 1 / R_K],
+    ["e2/h", 1 / R_K],
+    ["S", 1],
+    ["siemens", 1],
+    ["S/sq", 1],
+    ["S/square", 1],
+    ["mS", 1e-3],
+    ["uS", 1e-6],
+    ["ohm^-1", 1],
+    ["1/ohm", 1]
+  ]);
+
+  assert(
+    factors.has(normalized),
+    `Unsupported sheet-conductivity unit "${unit}". ` +
+    "Set SHEET_CONDUCTIVITY_TO_SI explicitly. " +
+    "Bulk conductivity requires a thickness conversion first."
+  );
+
+  return factors.get(normalized);
+}
+
+function invertConductivity(sxx, sxy) {
+  if (!Number.isFinite(sxx) || !Number.isFinite(sxy)) {
+    return [NaN, NaN];
+  }
+
+  // Scale before squaring to avoid unnecessary overflow/underflow.
+  const scale = Math.max(Math.abs(sxx), Math.abs(sxy));
+
+  // Both components zero -> singular conductivity tensor.
+  if (scale === 0) return [NaN, NaN];
+
+  const a = sxx / scale;
+  const b = sxy / scale;
+  const denominator = a * a + b * b;
+
+  const rxx =
+    ((a / denominator) / scale) *
+    resistanceFactor *
+    CONFIG.L_OVER_W;
+
+  const rxy =
+    ((b / denominator) / scale) *
+    resistanceFactor *
+    CONFIG.HALL_SIGN;
+
+  return [
+    Number.isFinite(rxx) ? rxx : NaN,
+    Number.isFinite(rxy) ? rxy : NaN
+  ];
+}
+
+function buildResistanceModel(xx, xy) {
+  assert(
+    xx.densityUnit === xy.densityUnit,
+    "The source files have different density units."
+  );
+
+  assert(
+    xx.conductivityUnit === xy.conductivityUnit,
+    "The source files have different conductivity units."
+  );
+
+  // Never combine unrelated cells by array index.
+  assert(
+    sameGrid(xx.B, xy.B) && sameGrid(xx.n, xy.n),
+    "The xx and xy files must have identical B_T and n grids. " +
+    "Resample them onto a common grid before using this viewer."
+  );
+
+  const conductanceFactor = sheetConductivityToSI(
+    xx.conductivityUnit
+  );
+
+  // Inverse stored conductivity -> ohms.
+  resistanceFactor = 1 / conductanceFactor;
+
+  if (CONFIG.OUTPUT_UNIT === "h/e^2") {
+    resistanceFactor /= R_K;
+  }
+
+  assert(
+    Number.isFinite(resistanceFactor) && resistanceFactor > 0,
+    "Invalid conductivity-to-resistance conversion factor."
+  );
+
+  model = {
+    B: xx.B,
+    n: xx.n,
+    sxx: xx.sigma,
+    sxy: xy.sigma,
+    densityUnit: xx.densityUnit,
+    conductivityUnit: xx.conductivityUnit
+  };
+
+  const rxx = new Float64Array(xx.sigma.length);
+  const rxy = new Float64Array(xx.sigma.length);
+
+  for (let i = 0; i < rxx.length; i++) {
+    const pair = invertConductivity(xx.sigma[i], xy.sigma[i]);
+
+    rxx[i] = pair[0];
+    rxy[i] = pair[1];
+  }
+
+  for (const [component, resistance] of [
+    ["xx", rxx],
+    ["xy", rxy]
+  ]) {
+    datasets.push({
+      component,
+      B: model.B,
+      n: model.n,
+      densityUnit: model.densityUnit,
+      resistance
+    });
+  }
+}
+
+
+// ============================================================================
+// 6. COLOR SCALES
+// ============================================================================
+
+function automaticColorLimit(values) {
+  const finite = values
+    .filter(Number.isFinite)
+    .map(Math.abs);
+
+  if (finite.length === 0) return 1;
+
+  finite.sort();
+
+  const position =
+    (finite.length - 1) * CONFIG.PLOT_PERCENTILE / 100;
+
+  const left = Math.floor(position);
+  const right = Math.ceil(position);
+  const weight = position - left;
+
+  const limit =
+    (1 - weight) * finite[left] +
+    weight * finite[right];
+
+  return limit > 0 ? limit : 1;
+}
+
+function colorSettings(data) {
+  const isXX = data.component === "xx";
+
+  const configuredLimit = isXX
+    ? CONFIG.XX_VLIMIT
+    : CONFIG.SYMMETRIC_VLIMIT;
+
+  const limit = configuredLimit === null
+    ? automaticColorLimit(data.resistance)
+    : Number(configuredLimit);
+
+  assert(
+    Number.isFinite(limit) && limit > 0,
+    `Invalid color limit for ${data.component}.`
+  );
+
+  // Normally Rxx is nonnegative. If negative samples exist, use
+  // a symmetric scale so they are not silently hidden.
+  const signed = !isXX || data.resistance.some(
+    value => Number.isFinite(value) && value < 0
+  );
+
+  return {
+    zmin: signed ? -limit : 0,
+    zmax: limit,
+    colorscale: signed ? "RdBu" : "Viridis",
+    reversescale: signed
+  };
+}
+
+
+// ============================================================================
+// 7. DENSITY CUTS: INTERPOLATE CONDUCTIVITY, THEN INVERT
+// ============================================================================
+
+function resistanceCuts(density) {
+  const nn = model.n.length;
+  const j = lowerBound(model.n, density);
+
+  const xx = new Array(model.B.length).fill(NaN);
+  const xy = new Array(model.B.length).fill(NaN);
+
+  const exact = j < nn && density === model.n[j];
+
+  if (!exact && (j === 0 || j === nn)) {
+    return {xx, xy};
+  }
+
+  const weight = exact
+    ? 0
+    : (density - model.n[j - 1]) /
+      (model.n[j] - model.n[j - 1]);
+
+  for (let i = 0; i < model.B.length; i++) {
+    const offset = i * nn;
+
+    let sxx;
+    let sxy;
+
+    if (exact) {
+      sxx = model.sxx[offset + j];
+      sxy = model.sxy[offset + j];
+
+    } else {
+      const xxLeft = model.sxx[offset + j - 1];
+      const xxRight = model.sxx[offset + j];
+      const xyLeft = model.sxy[offset + j - 1];
+      const xyRight = model.sxy[offset + j];
+
+      if (
+        !Number.isFinite(xxLeft) ||
+        !Number.isFinite(xxRight) ||
+        !Number.isFinite(xyLeft) ||
+        !Number.isFinite(xyRight)
+      ) {
+        continue;
+      }
+
+      sxx = (1 - weight) * xxLeft + weight * xxRight;
+      sxy = (1 - weight) * xyLeft + weight * xyRight;
+    }
+
+    const pair = invertConductivity(sxx, sxy);
+
+    xx[i] = pair[0];
+    xy[i] = pair[1];
+  }
+
+  return {xx, xy};
+}
+
+
+// ============================================================================
+// 8. CREATE MAPS AND CUT PLOTS
+// ============================================================================
+
+async function createPlots(data) {
+  const component = data.component;
+
+  const mapDiv = document.createElement("div");
+  const cutDiv = document.createElement("div");
+
+  mapDiv.className = "plot";
+  cutDiv.className = "plot";
+
+  document.getElementById("maps").appendChild(mapDiv);
+  document.getElementById("cuts").appendChild(cutDiv);
+
+  data.mapDiv = mapDiv;
+  data.cutDiv = cutDiv;
+
+  const BEdges = centerEdges(data.B, 0.001);
+  const nEdges = centerEdges(data.n, 0.01);
+
+  const z = Array.from(
+    {length: data.n.length},
+    (_, j) => Array.from(
+      {length: data.B.length},
+      (_, i) => {
+        const value = data.resistance[i * data.n.length + j];
+        return Number.isFinite(value) ? value : null;
+      }
+    )
+  );
+
+  const label = resistanceLabel(component);
+  const nUnit = densityUnitLabel(data.densityUnit);
+  const rUnit = resistanceUnitLabel();
+
+  await Plotly.newPlot(
+    mapDiv,
+    [{
+      type: "heatmap",
+      x: BEdges,
+      y: nEdges,
+      z,
+
+      ...colorSettings(data),
+
+      zauto: false,
+      zsmooth: false,
+      connectgaps: false,
+      hoverongaps: false,
+
+      colorbar: {
+        title: {text: `${label}<br>(${rUnit})`},
+        thickness: 18
+      },
+
+      hovertemplate:
+        "B = %{x:.6g} T<br>" +
+        "n = %{y:.6g}<br>" +
+        `${label} = %{z:.6g} ${rUnit}` +
+        "<extra></extra>"
+    }],
+    {
+      title: {
+        text: `${componentTitle(component)} ${label}(B,n)`
+      },
+
+      margin: {l: 85, r: 70, t: 65, b: 65},
+
+      xaxis: {
+        title: {text: "Magnetic field B (T)"},
+        range: [BEdges[0], BEdges[BEdges.length - 1]]
+      },
+
+      yaxis: {
+        title: {text: `Carrier density n (${nUnit})`},
+        range: [nMin, nMax]
+      },
+
+      shapes: [{
+        type: "line",
+        xref: "paper",
+        yref: "y",
+        x0: 0,
+        x1: 1,
+        y0: selectedDensity,
+        y1: selectedDensity,
+        line: {color: "black", width: 2, dash: "dash"}
+      }],
+
+      uirevision: `resistance-map-${component}`,
+      paper_bgcolor: "white",
+      plot_bgcolor: "white"
+    },
+    plotConfig
+  );
+
+  await Plotly.newPlot(
+    cutDiv,
+    [{
+      type: "scatter",
+      mode: "lines+markers",
+      x: data.B,
+      y: data.B.map(() => null),
+      connectgaps: false,
+
+      line: {
+        color: component === "xx" ? "#215bd7" : "#c0392b",
+        width: 2
+      },
+
+      marker: {size: 5},
+
+      hovertemplate:
+        "B = %{x:.6g} T<br>" +
+        `${label} = %{y:.6g} ${rUnit}` +
+        "<extra></extra>"
+    }],
+    {
+      title: {text: `${label}(B)`},
+      margin: {l: 85, r: 30, t: 65, b: 65},
+
+      xaxis: {
+        title: {text: "Magnetic field B (T)"},
+        range: [BEdges[0], BEdges[BEdges.length - 1]]
+      },
+
+      yaxis: {
+        title: {text: `${label} (${rUnit})`},
+        range: [-1, 1],
+        zeroline: true
+      },
+
+      showlegend: false,
+      paper_bgcolor: "white",
+      plot_bgcolor: "white"
+    },
+    plotConfig
+  );
+
+  mapDiv.on("plotly_click", event => {
+    if (saving) return;
+
+    const point = event.points?.[0];
+    if (!point) return;
+
+    // Heatmap pointNumber is normally [densityRow, fieldColumn].
+    // Use the stored density, not an inferred nonuniform-cell midpoint.
+    let row = Array.isArray(point.pointNumber)
+      ? point.pointNumber[0]
+      : null;
+
+    if (!Number.isInteger(row) || row < 0 || row >= data.n.length) {
+      const y = Number(point.y);
+      if (!Number.isFinite(y)) return;
+
+      const j = lowerBound(data.n, y);
+
+      if (j === 0) {
+        row = 0;
+      } else if (j === data.n.length) {
+        row = data.n.length - 1;
+      } else {
+        row = Math.abs(y - data.n[j - 1]) <= Math.abs(y - data.n[j])
+          ? j - 1
+          : j;
+      }
+    }
+
+    const density = data.n[row];
+
+    if (density >= nMin && density <= nMax) {
+      requestDensity(density);
+    }
+  });
+}
+
+
+// ============================================================================
+// 9. UPDATE SHARED DENSITY
+// ============================================================================
+
+async function renderDensity(density) {
+  const cuts = resistanceCuts(density);
+  const updates = [];
+  const counts = [];
+
+  for (const data of datasets) {
+    const values = cuts[data.component];
+
+    data.currentCut = values;
+
+    const plotValues = values.map(
+      value => Number.isFinite(value) ? value : null
+    );
+
+    const validCount = values.filter(Number.isFinite).length;
+
+    counts.push(
+      `R${data.component}: ${validCount}/${values.length} valid fields`
+    );
+
+    updates.push(
+      Plotly.update(
+        data.cutDiv,
+        {y: [plotValues]},
+        {
+          "title.text":
+            `${resistanceLabel(data.component)}(B) at ` +
+            `n = ${shortNumber(density)}`,
+          "yaxis.range": cutYRange(values)
+        },
+        [0]
+      )
+    );
+
+    updates.push(
+      Plotly.relayout(data.mapDiv, {
+        "shapes[0].y0": density,
+        "shapes[0].y1": density
+      })
+    );
+  }
+
+  await Promise.all(updates);
+
+  setStatus(
+    `n = ${shortNumber(density)} ` +
+    `(${densityUnitLabel(model.densityUnit)}) | ` +
+    counts.join(" | ")
+  );
+}
+
+function requestDensity(density) {
+  if (saving) return;
+
+  if (
+    !Number.isFinite(density) ||
+    density < nMin ||
+    density > nMax
+  ) {
+    setStatus(`Enter n in [${nMin}, ${nMax}].`);
+    numberInput.value = String(selectedDensity);
+    return;
+  }
+
+  selectedDensity = density;
+  requestedDensity = density;
+
+  slider.value = String(density);
+  numberInput.value = String(density);
+
+  if (!renderJob) {
+    renderJob = (async () => {
+      while (requestedDensity !== null) {
+        const target = requestedDensity;
+        requestedDensity = null;
+
+        await renderDensity(target);
+      }
+    })()
+      .catch(showError)
+      .finally(() => {
+        renderJob = null;
+      });
+  }
+
+  return renderJob;
+}
+
+
+// ============================================================================
+// 10. EXPORT CUT TABLES AND PNG AS ONE ZIP
+// ============================================================================
+
+function scientific(value) {
+  return Number.isFinite(value)
+    ? value.toExponential(16)
+    : "nan";
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(
+      new Error("Could not prepare the exported PNG.")
+    );
+
+    image.src = url;
+  });
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+
+  link.href = url;
+  link.download = filename;
+
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function saveCuts() {
+  if (saving) return;
+
+  saving = true;
+  controls.disabled = true;
+
+  try {
+    if (renderJob) await renderJob;
+
+    // Recompute the export directly from the selected density.
+    const density = selectedDensity;
+    const cuts = resistanceCuts(density);
+    const tag = density.toPrecision(12);
+
+    setStatus("Preparing resistance tables and PNG…");
+
+    const zip = new JSZip();
+
+    for (const data of datasets) {
+      const values = cuts[data.component];
+
+      const lines = [
+        `# n=${density.toPrecision(17)} [${model.densityUnit}]`,
+        ...sources.map(source => `# source=${source.source}`),
+        `# input_conductivity_unit=${model.conductivityUnit}`,
+        "# Assumption: sigma_yy=sigma_xx; sigma_yx=-sigma_xy",
+        "# D=sigma_xx^2+sigma_xy^2",
+        "# Rxx=(L/W)*sigma_xx/D, followed by unit conversion",
+        "# Rxy=HALL_SIGN*sigma_xy/D, followed by unit conversion",
+        `# L_OVER_W=${CONFIG.L_OVER_W}`,
+        `# HALL_SIGN=${CONFIG.HALL_SIGN}`,
+        `# inverse_stored_conductivity_to_output=${resistanceFactor}`,
+        "# Interpolation: conductivity first, then tensor inversion",
+        "# Both components must be valid at both interpolation endpoints",
+        "# Singular/nonfinite results are written as nan",
+        `# B[T] R_${data.component}[${resistanceUnitText()}]`
+      ];
+
+      for (let i = 0; i < data.B.length; i++) {
+        lines.push(
+          `${scientific(data.B[i])} ${scientific(values[i])}`
+        );
+      }
+
+      zip.file(
+        `R_${data.component}_n_${tag}.dat`,
+        lines.join("\n") + "\n"
+      );
+    }
+
+    const imageURLs = await Promise.all(
+      datasets.map(data =>
+        Plotly.toImage(data.cutDiv, {
+          format: "png",
+          width: CONFIG.EXPORT_WIDTH,
+          height: CONFIG.EXPORT_HEIGHT,
+          scale: CONFIG.EXPORT_SCALE
+        })
+      )
+    );
+
+    const images = await Promise.all(imageURLs.map(loadImage));
+    const canvas = document.createElement("canvas");
+
+    canvas.width = images.reduce(
+      (sum, image) => sum + image.width,
+      0
+    );
+
+    canvas.height = Math.max(
+      ...images.map(image => image.height)
+    );
+
+    const context = canvas.getContext("2d");
+
+    assert(context, "Could not initialize PNG export.");
+
+    context.fillStyle = "white";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+
+    let x = 0;
+
+    for (const image of images) {
+      context.drawImage(image, x, 0);
+      x += image.width;
+    }
+
+    zip.file(
+      `resistance_cuts_n_${tag}.png`,
+      canvas.toDataURL("image/png").split(",")[1],
+      {base64: true}
+    );
+
+    const blob = await zip.generateAsync({type: "blob"});
+
+    downloadBlob(blob, `resistance_cuts_n_${tag}.zip`);
+
+    setStatus(
+      `Downloaded resistance cuts for n = ${shortNumber(density)}.`
+    );
+
+  } catch (error) {
+    showError(error);
+
+  } finally {
+    saving = false;
+    controls.disabled = false;
+  }
+}
+
+
+// ============================================================================
+// 11. START APPLICATION
+// ============================================================================
+
+async function main() {
+  assert(
+    window.Plotly && window.JSZip,
+    "A plotting/export library could not load. Check your connection."
+  );
+
+  assert(
+    ["ohm", "h/e^2"].includes(CONFIG.OUTPUT_UNIT),
+    'OUTPUT_UNIT must be "ohm" or "h/e^2".'
+  );
+
+  assert(
+    Number.isFinite(CONFIG.L_OVER_W) && CONFIG.L_OVER_W > 0,
+    "L_OVER_W must be positive and finite."
+  );
+
+  assert(
+    CONFIG.HALL_SIGN === -1 || CONFIG.HALL_SIGN === 1,
+    "HALL_SIGN must be -1 or +1."
+  );
+
+  assert(
+    CONFIG.PLOT_PERCENTILE > 0 &&
+    CONFIG.PLOT_PERCENTILE <= 100,
+    "PLOT_PERCENTILE must be in (0, 100]."
+  );
+
+  for (const name of ["B_WINDOW", "N_WINDOW"]) {
+    const window = CONFIG[name];
+
+    assert(
+      window === null ||
+      (
+        Array.isArray(window) &&
+        window.length === 2 &&
+        window.every(Number.isFinite) &&
+        window[0] <= window[1]
+      ),
+      `${name} must be null or a finite [minimum, maximum] pair.`
+    );
+  }
+
+  const h5wasm = (
+    await import(
+      "https://cdn.jsdelivr.net/npm/h5wasm@0.10.3/dist/esm/hdf5_hl.js"
+    )
+  ).default;
+
+  const {FS} = await h5wasm.ready;
+
+  for (const component of ["xx", "xy"]) {
+    sources.push(
+      await loadComponent(component, h5wasm, FS)
+    );
+  }
+
+  setStatus("Inverting the conductivity tensor…");
+
+  buildResistanceModel(sources[0], sources[1]);
+
+  nMin = model.n[0];
+  nMax = model.n[model.n.length - 1];
+
+  if (CONFIG.N_WINDOW !== null) {
+    nMin = Math.max(nMin, CONFIG.N_WINDOW[0]);
+    nMax = Math.min(nMax, CONFIG.N_WINDOW[1]);
+  }
+
+  assert(
+    Number.isFinite(nMin) &&
+    Number.isFinite(nMax) &&
+    nMax > nMin,
+    "No usable density interval, or N_WINDOW is invalid."
+  );
+
+  selectedDensity = CONFIG.INITIAL_DENSITY === null
+    ? (nMin + nMax) / 2
+    : Number(CONFIG.INITIAL_DENSITY);
+
+  assert(
+    Number.isFinite(selectedDensity) &&
+    selectedDensity >= nMin &&
+    selectedDensity <= nMax,
+    `INITIAL_DENSITY must be in [${nMin}, ${nMax}].`
+  );
+
+  for (const input of [slider, numberInput]) {
+    input.min = String(nMin);
+    input.max = String(nMax);
+    input.value = String(selectedDensity);
+  }
+
+  document.getElementById("density-unit").textContent =
+    densityUnitLabel(model.densityUnit);
+
+  const transverseConvention = CONFIG.HALL_SIGN === -1
+    ? "Rxy uses the tensor element ρxy = −σxy/D."
+    : "Rxy uses the opposite transverse polarity, ρyx = +σxy/D.";
+
+  document.getElementById("conversion-note").textContent =
+    "Assumes sheet conductivity with σyy = σxx and σyx = −σxy. " +
+    "D = σxx² + σxy². " +
+    `Rxx = (L/W) σxx/D, with L/W = ${CONFIG.L_OVER_W}. ` +
+    transverseConvention + " " +
+    `Output units: ${resistanceUnitLabel()}. ` +
+    "Map colors use the configured limits or automatic percentile " +
+    "limits; hover values, cuts, and exported tables are not clipped.";
+
+  setStatus("Drawing resistance maps…");
+
+  for (const data of datasets) {
+    await createPlots(data);
+  }
+
+  for (const source of sources) {
+    const link = document.createElement("a");
+
+    link.href = source.url;
+    link.download = `conductivity_${source.component}_n_B.h5`;
+    link.textContent =
+      `Download source ${source.component} conductivity HDF5`;
+
+    document.getElementById("downloads").appendChild(link);
+  }
+
+  slider.addEventListener("input", () => {
+    requestDensity(slider.valueAsNumber);
+  });
+
+  numberInput.addEventListener("change", () => {
+    requestDensity(numberInput.valueAsNumber);
+  });
+
+  numberInput.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      requestDensity(numberInput.valueAsNumber);
+    }
+  });
+
+  document.getElementById("save-cuts")
+    .addEventListener("click", saveCuts);
+
+  await requestDensity(selectedDensity);
+
+  controls.disabled = false;
+}
+
+main().catch(showError);
+
+</script>
+</body>
+</html>
