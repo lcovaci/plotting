@@ -1022,12 +1022,10 @@ function sharedXAxis() {
     }],
     {
       title: {text: `${label}(B)`},
-      margin: {l: 85, r: 30, t: 65, b: 65},
+      margin: sharedMargin(),
 
-      xaxis: {
-        title: {text: "Magnetic field B (T)"},
-        range: [BEdges[0], BEdges[BEdges.length - 1]]
-      },
+      xaxis: sharedXAxis(),
+
 
       yaxis: {
         title: {text: `${label} (${rUnit})`},
