@@ -892,6 +892,32 @@ async function createPlots(data) {
 
   const BEdges = centerEdges(data.B, 0.001);
   const nEdges = centerEdges(data.n, 0.01);
+  
+  // Reserve the same colorbar space in both the map and its cut.
+function sharedMargin() {
+  return {
+    l: 95,
+    r: 120,
+    t: 65,
+    b: 65,
+    autoexpand: false
+  };
+}
+
+function sharedXAxis() {
+  return {
+    title: {text: "Magnetic field B (T)"},
+    range: [BEdges[0], BEdges[BEdges.length - 1]],
+    autorange: false,
+    domain: [0, 1],
+    automargin: false,
+
+    // Identical tick positions on maps and cuts.
+    tickmode: "linear",
+    tick0: 0,
+    dtick: 1
+  };
+}
 
   const z = Array.from(
     {length: data.n.length},
@@ -923,9 +949,16 @@ async function createPlots(data) {
       connectgaps: false,
       hoverongaps: false,
 
+
       colorbar: {
-        title: {text: `${label}<br>(${rUnit})`},
-        thickness: 18
+        title: {
+          text: `${label}<br>(${rUnit})`
+        },
+        thickness: 18,
+        x: 1.03,
+        xanchor: "left",
+        y: 0.5,
+        len: 0.85
       },
 
       hovertemplate:
@@ -939,12 +972,9 @@ async function createPlots(data) {
         text: `${componentTitle(component)} ${label}(B,n)`
       },
 
-      margin: {l: 85, r: 70, t: 65, b: 65},
+      margin: sharedMargin(),
 
-      xaxis: {
-        title: {text: "Magnetic field B (T)"},
-        range: [BEdges[0], BEdges[BEdges.length - 1]]
-      },
+      xaxis: sharedXAxis(),
 
       yaxis: {
         title: {text: `Carrier density n (${nUnit})`},
