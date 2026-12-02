@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>LDOS viewer</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+<style>
+ body{font-family:system-ui,sans-serif;margin:14px;background:#f6f6f6}
+ #controls{display:grid;grid-template-columns:70px 1fr 140px;gap:6px 12px;align-items:center;max-width:1190px}
+ input[type=range]{width:100%}
+ .bar{margin:8px 0 10px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+ .row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+ .panel{background:#fff;border:1px solid #ddd}
+ .hint{color:#666;font-size:12px}
+</style></head><body>
+<h3 style="margin:4px 0 6px" id="title">LDOS viewer</h3>
+<div class="bar">cube file <input type="file" id="pick" accept=".h5,.hdf5"> <span id="status" class="hint"></span></div>
+<div id="app" style="display:none">
+ <div id="controls">
+  <b>Energy</b><input id="sE" type="range" min="0" step="1"><span id="lE"></span>
+  <b>Field</b><input id="sB" type="range" min="0" step="1"><span id="lB"></span>
+ </div>
+ <div class="bar">
+  <button id="play">&#9654; play E</button>
+  <label>colour scale <select id="cmode">
+    <option value="map">per map</option>
+    <option value="energy" selected>fixed across B (this E)</option>
+    <option value="field">fixed across E (this B)</option>
+    <option value="global">global</option></select></label>
+  <label><input type="checkbox" id="log"> log</label>
+  <label>colormap <select id="cmap"></select></label>
+  <label><input type="checkbox" id="rev"> reverse</label>
+  <label><input type="checkbox" id="pot" checked> dot edge</label>
+  <label>fan site <select id="fsite"></select></label>
+  <span class="hint">click map = pick site &middot; click curves/fan = jump</span>
+ </div>
+ <div class="row"><div id="map" class="panel" style="width:560px;height:520px"></div>
+                  <div id="curves" class="panel" style="width:622px;height:520px"></div></div>
+ <div class="row"><div id="fan" class="panel" style="width:1190px;height:430px"></div></div>
+</div>
+
+<script type="module">
+// Pin a version (e.g. h5wasm@0.8) instead of @latest if you want to be safe against future changes.
+import h5wasm from "https://cdn.jsdelivr.net/npm/h5wasm@latest/dist/esm/hdf5_hl.js";
+const { FS } = await h5wasm.ready;
+
+const $ = id => document.getElementById(id);
+const status = t => $('status').textContent = t;
+const P = new URLSearchParams(location.search);
+const SPAN = +(P.get('span') || 1), RES = +(P.get('res') || 150), FRAME_MS = +(P.get('ms') || 120);
+const LOGFLOOR = 1e-3;
+const PREF = ['dot_centre', 'bond_midpoint', 'triangle_centre', 'cell_average'];
+const num = a => Array.from(a, Number);                       // also converts BigInt64 (int64) arrays
+const scalar = v => Number(ArrayBuffer.isView(v) || Array.isArray(v) ? v[0] : v);
+const mod = (a, n) => ((a % n) + n) % n;
+const linspace = (a, b, n) => Array.from({length: n}, (_, i) => a + (b - a) * i / (n - 1));
+const pretty = k => k.replace(/_/g, ' ');
+let S = null, path = null;
+
+// ---------------- colormaps ----------------
+const seq = cols => cols.map((c, i) => [i / (cols.length - 1), c]);
+const CMAPS = {
+  Inferno: seq(['#000004', '#1b0c41', '#4a0c6b', '#781c6d', '#a52c60', '#cf4446', '#ed6925', '#fb9b06', '#f7d13d', '#fcffa4']),
+  Magma:   seq(['#000004', '#180f3d', '#440f76', '#721f81', '#9e2f7f', '#cd4071', '#f1605d', '#fd9668', '#feca8d', '#fcfdbf']),
+  Plasma:  seq(['#0d0887', '#46039f', '#7201a8', '#9c179e', '#bd3786', '#d8576b', '#ed7953', '#fb9f3a', '#fdca26', '#f0f921']),
+  Turbo:   seq(['#30123b', '#4145ab', '#4675ed', '#39a2fc', '#1bcfd4', '#24eca6', '#61fc6c', '#a4fc3b',
+                '#d1e835', '#f3c63a', '#fe9b2d', '#f36315', '#d93806', '#b11901', '#7a0402']),
+  // Plotly built-ins (passed by name)
+  Viridis: 'Viridis', Cividis: 'Cividis', Hot: 'Hot', Blackbody: 'Blackbody', Electric: 'Electric',
+  Greys: 'Greys', YlGnBu: 'YlGnBu', YlOrRd: 'YlOrRd', RdBu: 'RdBu', Jet: 'Jet',
+  // add your own: Mine: seq(['#000000', '#3060ff', '#ffffff']),
+};
+Object.keys(CMAPS).forEach(k => $('cmap').add(new Option(k, k)));
+$('cmap').value = Object.keys(CMAPS).find(k => k.toLowerCase() === (P.get('cmap') || 'inferno').toLowerCase()) || 'Inferno';
+$('rev').checked = P.get('rev') === '1';
+const colorscale = () => CMAPS[$('cmap').value];
+
+// ---------------- loading ----------------
+function openBytes(bytes, name) {
+  try {
+    if (S) { clearInterval(S.timer); S.f.close(); ['map', 'curves', 'fan'].forEach(id => Plotly.purge(id)); }
+    if (path) try { FS.unlink(path); } catch (e) {}
+    path = '/' + name.replace(/[^\w.-]/g, '_');
+    FS.writeFile(path, bytes);
+    start(new h5wasm.File(path, 'r'), name);
+    status(`${name}: ${S.nB} fields x ${S.nE} energies x ${S.nS} sites`);
+  } catch (err) { console.error(err); status('error: ' + err.message); }
+}
+$('pick').onchange = async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  status(`reading ${f.name} ...`); openBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+};
+
+// ---------------- setup ----------------
+function start(f, name) {
+  if (!f.keys().includes('summary'))
+    throw Error(`${name} has no /summary group - run: python ldos_cube.py summary ${name}`);
+  const ds = f.get('ldos'), [nB, nE, nS] = ds.shape.map(Number);
+  const mg = f.get('mesh'), get = k => num(mg.get(k).value);
+  const sg = f.get('summary'), cg = sg.get('curves'), ck = cg.keys();
+  const names = [...PREF.filter(k => ck.includes(k)), ...ck.filter(k => !PREF.includes(k))];
+  const spg = f.get('special'), spk = spg.keys();
+  const Xc = get('Xc'), Yc = get('Yc');
+  S = {f, ds, nB, nE, nS, N: scalar(mg.attrs['N'].value), h: scalar(mg.attrs['h_nm'].value),
+       B: num(f.get('B').value), Em: num(f.get('E').value).map(e => e * 1e3), names,
+       CURV: Object.fromEntries(names.map(k => [k, Float32Array.from(cg.get(k).value)])),
+       pct: Float32Array.from(sg.get('pct').value), clip: scalar(sg.attrs['clip'].value),
+       sp: PREF.filter(k => spk.includes(k)).map(k => { const i = scalar(spg.get(k).value);
+             return {name: pretty(k), i, x: Xc[i], y: Yc[i]}; }),
+       ie: 0, ib: 0, pick: null, timer: null, fan: null, blk: null, blkB: -1, col: null,
+       cache: nE * nS * 4 <= 128e6};
+  S.pctmax = S.pct.reduce((a, b) => Math.max(a, b), 0);
+  geometry(get('J1'), get('J2'), Xc, Yc, get('V_eV'));
+  $('title').textContent = `LDOS viewer - ${name}`;
+  $('app').style.display = '';
+  $('play').innerHTML = '&#9654; play E';
+
+  $('fsite').innerHTML = '';
+  names.forEach(k => $('fsite').add(new Option(pretty(k), k)));
+  $('fsite').value = names.includes('cell_average') ? 'cell_average' : names[0];
+  $('sE').max = nE - 1; $('sB').max = nB - 1;
+  const e0 = P.get('e0') !== null ? nearest(S.Em, +P.get('e0')) : Math.floor(nE / 2);
+  initMap(); initCurves(); initFan();
+  updateFan(true); setB(0); setE(e0);
+}
+
+// barycentric weights of every map pixel on the (tiled) triangular mesh
+function geometry(J1, J2, Xc, Yc, V) {
+  const {N, h, nS} = S, c = Math.sqrt(3) / 2;
+  let ox = 0, oy = 0;
+  for (let s = 0; s < nS; s++) { ox += Xc[s] - (J1[s] + 0.5 * J2[s]) * h; oy += Yc[s] - c * J2[s] * h; }
+  ox /= nS; oy /= nS;
+  const LUT = new Int32Array(N * N).fill(-1);
+  for (let s = 0; s < nS; s++) LUT[mod(J1[s], N) * N + mod(J2[s], N)] = s;
+  const half = SPAN * N * h;
+  S.gx = linspace(-half, half, RES); S.gy = S.gx.slice();
+  S.IDX = new Int32Array(3 * RES * RES).fill(-1); S.W = new Float32Array(3 * RES * RES);
+  for (let r = 0; r < RES; r++) for (let q = 0; q < RES; q++) {
+    const u2 = (S.gy[r] - oy) / (c * h), u1 = (S.gx[q] - ox) / h - 0.5 * u2;
+    const i = Math.floor(u1), j = Math.floor(u2), f1 = u1 - i, f2 = u2 - j;
+    const [v, w] = f1 + f2 <= 1 ? [[[i, j], [i + 1, j], [i, j + 1]], [1 - f1 - f2, f1, f2]]
+                                : [[[i + 1, j + 1], [i + 1, j], [i, j + 1]], [f1 + f2 - 1, 1 - f2, 1 - f1]];
+    const s3 = v.map(([a, b]) => LUT[mod(a, N) * N + mod(b, N)]);
+    if (s3.some(s => s < 0)) continue;
+    const p = 3 * (r * RES + q);
+    for (let t = 0; t < 3; t++) { S.IDX[p + t] = s3[t]; S.W[p + t] = w[t]; }
+  }
+  let vmin = Infinity, vmax = -Infinity; for (const x of V) { vmin = Math.min(vmin, x); vmax = Math.max(vmax, x); }
+  S.Vgrid = vmax - vmin > 1e-12 ? gridZ(V.map(x => x * 1e3), 1, true) : null;
+  S.Vmid = 0.5 * (vmin + vmax) * 1e3;
+  const j1 = J1.reduce((a, b) => Math.min(a, b)), j2 = J2.reduce((a, b) => Math.min(a, b));
+  const cj = [[j1, j2], [j1 + N, j2], [j1 + N, j2 + N], [j1, j2 + N], [j1, j2]].map(([a, b]) => [a - 0.5, b - 0.5]);
+  S.cell = [cj.map(([a, b]) => (a + 0.5 * b) * h + ox), cj.map(([, b]) => c * b * h + oy)];
+}
+
+// ---------------- data access (reads slices of /ldos on demand) ----------------
+function block(b) { if (S.blkB !== b) { S.blk = S.ds.slice([[b, b + 1], [], []]); S.blkB = b; } return S.blk; }
+function siteVals(b, e) {
+  const n = S.nS;
+  return S.cache ? block(b).subarray(e * n, (e + 1) * n) : S.ds.slice([[b, b + 1], [e, e + 1], []]);
+}
+function siteCurve(b, s) {
+  if (!S.cache) return S.ds.slice([[b, b + 1], [], [s, s + 1]]);
+  const k = block(b), out = new Float32Array(S.nE);
+  for (let e = 0; e < S.nE; e++) out[e] = k[e * S.nS + s];
+  return out;
+}
+function siteFan(s) {                        // [B, E] at one site: reads the whole cube once per pick
+  if (!S.col || S.col.s !== s) S.col = {s, v: S.ds.slice([[], [], [s, s + 1]])};
+  return S.col.v;
+}
+
+// ---------------- helpers ----------------
+const isLog = () => $('log').checked;
+const tf = (v, zmax) => isLog() ? Math.log10(Math.max(v, zmax * LOGFLOOR)) : v;
+const crange = zmax => isLog() ? [Math.log10(zmax * LOGFLOOR), Math.log10(zmax)] : [0, zmax];
+const cbTitle = () => isLog() ? 'log10 LDOS' : 'LDOS (1/eV/site)';
+const fmtE = e => `${S.Em[e].toFixed(2)} meV`, fmtB = b => `${S.B[b].toFixed(3)} T`;
+function nearest(arr, v) { let k = 0; for (let i = 1; i < arr.length; i++) if (Math.abs(arr[i] - v) < Math.abs(arr[k] - v)) k = i; return k; }
+function pctl(vals, q) { const s = Float64Array.from(vals).sort(); return s[Math.floor(q / 100 * (s.length - 1))] || 0; }
+function zmaxFor(b, e) {
+  const {nB, nE, pct} = S, m = $('cmode').value; let z = 0;
+  if (m === 'map') z = pct[b * nE + e];
+  else if (m === 'energy') for (let k = 0; k < nB; k++) z = Math.max(z, pct[k * nE + e]);
+  else if (m === 'field') for (let k = 0; k < nE; k++) z = Math.max(z, pct[b * nE + k]);
+  else z = S.pctmax;
+  return z > 0 ? z : 1e-30;
+}
+function gridZ(v, zmax, raw = false) {
+  const {IDX, W} = S, z = new Array(RES);
+  for (let r = 0; r < RES; r++) {
+    const row = new Array(RES);
+    for (let q = 0; q < RES; q++) {
+      const p = 3 * (r * RES + q), i0 = IDX[p];
+      if (i0 < 0) { row[q] = null; continue; }
+      const x = W[p] * v[i0] + W[p + 1] * v[IDX[p + 1]] + W[p + 2] * v[IDX[p + 2]];
+      row[q] = raw ? x : tf(x, zmax);
+    }
+    z[r] = row;
+  }
+  return z;
+}
+
+// ---------------- map ----------------
+function initMap() {
+  const XR = [S.gx[0], S.gx[RES - 1]], YR = [S.gy[0], S.gy[RES - 1]];
+  const tr = [
+    {type: 'heatmap', x: S.gx, y: S.gy, z: [[0]], colorscale: colorscale(), reversescale: $('rev').checked,
+     colorbar: {title: {text: cbTitle()}, len: 0.9},
+     hovertemplate: 'x %{x:.2f} nm, y %{y:.2f} nm<br>%{z:.4g}<extra></extra>'},
+    S.Vgrid ? {type: 'contour', x: S.gx, y: S.gy, z: S.Vgrid, autocontour: false, showscale: false, hoverinfo: 'skip',
+               contours: {start: S.Vmid, end: S.Vmid, size: 1, coloring: 'none'}, line: {color: 'white', width: 1, dash: 'dash'},
+               visible: $('pot').checked}
+            : {type: 'scatter', x: [], y: []},
+    {type: 'scatter', mode: 'lines', x: S.cell[0], y: S.cell[1], line: {color: 'cyan', width: 1}, hoverinfo: 'skip'},
+    {type: 'scatter', mode: 'markers', x: S.sp.map(p => p.x), y: S.sp.map(p => p.y), text: S.sp.map(p => p.name),
+     hovertemplate: '%{text}<extra></extra>',
+     marker: {symbol: ['circle-open', 'square-open', 'triangle-up-open'], size: 10, color: 'cyan', line: {width: 2}}},
+    {type: 'scatter', mode: 'markers', x: [], y: [], hoverinfo: 'skip',
+     marker: {symbol: 'x-thin-open', size: 13, color: 'lime', line: {width: 2}}}];
+  Plotly.newPlot('map', tr, {margin: {l: 55, r: 10, t: 40, b: 45}, showlegend: false,
+    xaxis: {title: {text: 'x (nm, rel. to dot)'}, range: XR},
+    yaxis: {title: {text: 'y (nm)'}, range: YR, scaleanchor: 'x'}}, {responsive: true});
+  $('map').on('plotly_click', ev => {
+    const p = ev.points.find(q => q.curveNumber === 0); if (!p) return;
+    const [r, c] = p.pointNumber, k = 3 * (r * RES + c); if (S.IDX[k] < 0) return;
+    let j = 0; for (let t = 1; t < 3; t++) if (S.W[k + t] > S.W[k + j]) j = t;
+    S.pick = {s: S.IDX[k + j], x: p.x, y: p.y};
+    Plotly.restyle('map', {x: [[S.pick.x]], y: [[S.pick.y]]}, [4]);
+    if (![...$('fsite').options].some(o => o.value === 'picked')) $('fsite').add(new Option('picked site', 'picked'));
+    updateCurves(true);
+    if ($('fsite').value === 'picked') updateFanAsync();
+  });
+}
+function updateMap() {
+  const zmax = zmaxFor(S.ib, S.ie), [z0, z1] = crange(zmax);
+  Plotly.update('map', {z: [gridZ(siteVals(S.ib, S.ie), zmax)], zmin: [z0], zmax: [z1], 'colorbar.title.text': [cbTitle()]},
+    {title: {text: `E = ${fmtE(S.ie)},  B = ${fmtB(S.ib)}`, font: {size: 14}}}, [0]);
+}
+
+// ---------------- curves ----------------
+const COL = ['#1f77b4', '#ff7f0e', '#2ca02c', '#000'];
+const vline = x => ({type: 'line', xref: 'x', yref: 'paper', x0: x, x1: x, y0: 0, y1: 1, line: {color: 'red', width: 1}});
+function initCurves() {
+  const tr = S.names.map((k, i) => ({type: 'scatter', mode: 'lines', x: S.Em, y: [], name: pretty(k),
+    line: {color: COL[i % 4], width: 1.3, dash: k === 'cell_average' ? 'dash' : 'solid'}}));
+  tr.push({type: 'scatter', mode: 'lines', x: S.Em, y: [], name: 'picked site', visible: false,
+           line: {color: 'limegreen', width: 1.6}});
+  Plotly.newPlot('curves', tr, {margin: {l: 60, r: 10, t: 40, b: 45},
+    xaxis: {title: {text: 'E (meV)'}}, yaxis: {title: {text: 'LDOS (1/eV/site)'}},
+    legend: {x: 0.01, y: 0.99, bgcolor: 'rgba(255,255,255,0.7)'}}, {responsive: true});
+  $('curves').on('plotly_click', ev => setE(nearest(S.Em, ev.points[0].x)));
+}
+function updateCurves(full) {
+  if (full) {
+    const {ib, nE} = S;
+    const ys = S.names.map(k => Array.from(S.CURV[k].subarray(ib * nE, (ib + 1) * nE)));
+    ys.push(S.pick ? Array.from(siteCurve(ib, S.pick.s)) : []);
+    Plotly.update('curves', {y: ys, visible: [...S.names.map(() => true), !!S.pick],
+      name: [...S.names.map(pretty), S.pick ? `picked site ${S.pick.s}` : 'picked site']},
+      {'yaxis.type': isLog() ? 'log' : 'linear', title: {text: `LDOS(E) at B = ${fmtB(ib)}`, font: {size: 14}}});
+  }
+  Plotly.relayout('curves', {shapes: [vline(S.Em[S.ie])]});
+}
+
+// ---------------- fan ----------------
+function fanData() {
+  const {nB, nE} = S, s = $('fsite').value, isPick = s === 'picked' && S.pick;
+  const C = isPick ? siteFan(S.pick.s) : (S.CURV[s] || S.CURV[S.names[0]]);
+  const zmax = Math.max(pctl(C, S.clip), 1e-30), z = new Array(nE);
+  for (let e = 0; e < nE; e++) { const row = new Array(nB); for (let b = 0; b < nB; b++) row[b] = tf(C[b * nE + e], zmax); z[e] = row; }
+  return {z, zmax, label: isPick ? `picked site ${S.pick.s}` : pretty(s)};
+}
+function initFan() {
+  Plotly.newPlot('fan', [{type: 'heatmap', x: S.B, y: S.Em, z: [[0]], colorscale: colorscale(), reversescale: $('rev').checked,
+    hovertemplate: 'B %{x:.3f} T, E %{y:.2f} meV<br>%{z:.4g}<extra></extra>'}],
+    {margin: {l: 60, r: 10, t: 40, b: 45}, xaxis: {title: {text: 'B (T)'}}, yaxis: {title: {text: 'E (meV)'}}},
+    {responsive: true});
+  $('fan').on('plotly_click', ev => { const p = ev.points[0]; setB(nearest(S.B, p.x)); setE(nearest(S.Em, p.y)); });
+}
+function updateFan(full) {
+  if (full || !S.fan) {
+    S.fan = fanData(); const [z0, z1] = crange(S.fan.zmax);
+    Plotly.update('fan', {z: [S.fan.z], zmin: [z0], zmax: [z1], 'colorbar.title.text': [cbTitle()]},
+      {title: {text: `LDOS(E, B) at ${S.fan.label}`, font: {size: 14}}});
+  }
+  Plotly.relayout('fan', {shapes: [
+    {type: 'line', xref: 'x', yref: 'paper', x0: S.B[S.ib], x1: S.B[S.ib], y0: 0, y1: 1, line: {color: 'cyan', width: 1, dash: 'dot'}},
+    {type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: S.Em[S.ie], y1: S.Em[S.ie], line: {color: 'cyan', width: 1, dash: 'dot'}}]});
+}
+function updateFanAsync() {
+  const old = $('status').textContent;
+  status('reading site over all fields ...');
+  setTimeout(() => { updateFan(true); status(old); }, 20);
+}
+
+// ---------------- controls ----------------
+function setE(e) {
+  S.ie = Math.max(0, Math.min(S.nE - 1, e)); $('sE').value = S.ie; $('lE').textContent = fmtE(S.ie);
+  updateMap(); updateCurves(false); updateFan(false);
+}
+function setB(b) {
+  S.ib = Math.max(0, Math.min(S.nB - 1, b)); $('sB').value = S.ib; $('lB').textContent = fmtB(S.ib);
+  updateMap(); updateCurves(true); updateFan(false);
+}
+function applyCmap() {
+  if (!S) return;
+  const u = {colorscale: [colorscale()], reversescale: [$('rev').checked]};
+  Plotly.restyle('map', u, [0]);
+  Plotly.restyle('fan', u, [0]);
+}
+$('sE').oninput = () => setE(+$('sE').value);
+$('sB').oninput = () => setB(+$('sB').value);
+$('cmode').onchange = () => updateMap();
+$('log').onchange = () => { updateMap(); updateCurves(true); updateFan(true); };
+$('cmap').onchange = applyCmap;
+$('rev').onchange = applyCmap;
+$('pot').onchange = () => Plotly.restyle('map', {visible: [$('pot').checked]}, [1]);
+$('fsite').onchange = () => updateFanAsync();
+$('play').onclick = () => {
+  if (!S) return;
+  if (S.timer) { clearInterval(S.timer); S.timer = null; $('play').innerHTML = '&#9654; play E'; return; }
+  const step = Math.max(1, Math.round(S.nE / 150));
+  S.timer = setInterval(() => setE((S.ie + step) % S.nE), FRAME_MS);
+  $('play').innerHTML = '&#10074;&#10074; pause';
+};
+
+// ---------------- auto-load (keep this last: everything above must be defined first) ----------------
+const url = P.get('file') || 'cube_web.h5';
+try {
+  status(`fetching ${url} ...`);
+  const r = await fetch(url); if (!r.ok) throw Error(`HTTP ${r.status}`);
+  openBytes(new Uint8Array(await r.arrayBuffer()), url.split('/').pop());
+} catch (err) { status(`could not fetch ${url} (${err.message}) - choose the cube file above`); }
+</script></body></html>
