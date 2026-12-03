@@ -11,7 +11,16 @@
  .hint{color:#666;font-size:12px}
 </style></head><body>
 <h3 style="margin:4px 0 6px" id="title">LDOS viewer</h3>
-<div class="bar">cube file <input type="file" id="pick" accept=".h5,.hdf5"> <span id="status" class="hint"></span></div>
+https://zenodo.org/records/24775306?token=
+
+ <label for="cube-select">Cube file</label>
+<select id="cube-select">
+  <option value="https://zenodo.org/api/records/24775306/files/cube_web_0.03.h5/content?token=eyJhbGciOiJIUzUxMiJ9.eyJpZCI6ImIyYmEzZDY1LTZiZTktNDVkNS1iYjI0LWQ3MWEyYjkyOTViNiIsImRhdGEiOnt9LCJyYW5kb20iOiIyYjNhMWZkZmU2YWNjODRjYjkyOWRlZDZkNTk0ODBhNSJ9.0R0Fm5ZdOEkWELO73tghZygeuA6PFF5jGosmgvGheJnl43QxP428DYKoVwmsxgv4kvuM_jNAhHeSzM5rU60HJg">Triangular V barrier 0.03meV</option>
+  <option value="https://zenodo.org/api/records/24775306/files/cube_web_0.06.h5/content?token=eyJhbGciOiJIUzUxMiJ9.eyJpZCI6ImIyYmEzZDY1LTZiZTktNDVkNS1iYjI0LWQ3MWEyYjkyOTViNiIsImRhdGEiOnt9LCJyYW5kb20iOiIyYjNhMWZkZmU2YWNjODRjYjkyOWRlZDZkNTk0ODBhNSJ9.0R0Fm5ZdOEkWELO73tghZygeuA6PFF5jGosmgvGheJnl43QxP428DYKoVwmsxgv4kvuM_jNAhHeSzM5rU60HJg">Triangular V barrier 0.06meV</option>
+  <option value="https://zenodo.org/api/records/24775306/files/cube_web_kag_2T.h5/content?token=eyJhbGciOiJIUzUxMiJ9.eyJpZCI6ImIyYmEzZDY1LTZiZTktNDVkNS1iYjI0LWQ3MWEyYjkyOTViNiIsImRhdGEiOnt9LCJyYW5kb20iOiIyYjNhMWZkZmU2YWNjODRjYjkyOWRlZDZkNTk0ODBhNSJ9.0R0Fm5ZdOEkWELO73tghZygeuA6PFF5jGosmgvGheJnl43QxP428DYKoVwmsxgv4kvuM_jNAhHeSzM5rU60HJg">Kagome V barrier 0.02meV</option>
+</select>
+
+ 
 <div id="app" style="display:none">
  <div id="controls">
   <b>Energy</b><input id="sE" type="range" min="0" step="1"><span id="lE"></span>
