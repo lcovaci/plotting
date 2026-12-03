@@ -18,7 +18,7 @@
   <option value="https://zenodo.org/api/records/24775306/files/cube_web_0.06.h5/content?token=eyJhbGciOiJIUzUxMiJ9.eyJpZCI6ImIyYmEzZDY1LTZiZTktNDVkNS1iYjI0LWQ3MWEyYjkyOTViNiIsImRhdGEiOnt9LCJyYW5kb20iOiIyYjNhMWZkZmU2YWNjODRjYjkyOWRlZDZkNTk0ODBhNSJ9.0R0Fm5ZdOEkWELO73tghZygeuA6PFF5jGosmgvGheJnl43QxP428DYKoVwmsxgv4kvuM_jNAhHeSzM5rU60HJg">Triangular V barrier 0.06meV</option>
   <option value="https://zenodo.org/api/records/24775306/files/cube_web_kag_2T.h5/content?token=eyJhbGciOiJIUzUxMiJ9.eyJpZCI6ImIyYmEzZDY1LTZiZTktNDVkNS1iYjI0LWQ3MWEyYjkyOTViNiIsImRhdGEiOnt9LCJyYW5kb20iOiIyYjNhMWZkZmU2YWNjODRjYjkyOWRlZDZkNTk0ODBhNSJ9.0R0Fm5ZdOEkWELO73tghZygeuA6PFF5jGosmgvGheJnl43QxP428DYKoVwmsxgv4kvuM_jNAhHeSzM5rU60HJg">Kagome V barrier 0.02meV</option>
 </select>
-
+<p id="status" role="status"></p>
  
 <div id="app" style="display:none">
  <div id="controls">
@@ -91,10 +91,7 @@ function openBytes(bytes, name) {
     status(`${name}: ${S.nB} fields x ${S.nE} energies x ${S.nS} sites`);
   } catch (err) { console.error(err); status('error: ' + err.message); }
 }
-$('pick').onchange = async ev => {
-  const f = ev.target.files[0]; if (!f) return;
-  status(`reading ${f.name} ...`); openBytes(new Uint8Array(await f.arrayBuffer()), f.name);
-};
+
 
 // ---------------- setup ----------------
 function start(f, name) {
@@ -331,10 +328,28 @@ $('play').onclick = () => {
 };
 
 // ---------------- auto-load (keep this last: everything above must be defined first) ----------------
-const url = P.get('file') || 'cube_web.h5';
-try {
-  status(`fetching ${url} ...`);
-  const r = await fetch(url); if (!r.ok) throw Error(`HTTP ${r.status}`);
-  openBytes(new Uint8Array(await r.arrayBuffer()), url.split('/').pop());
-} catch (err) { status(`could not fetch ${url} (${err.message}) - choose the cube file above`); }
+const select = $('cube-select');
+
+async function loadCube(url) {
+  select.disabled = true;
+  try {
+    const name = new URL(url, document.baseURI).pathname
+      .split('/').filter(Boolean)
+      .filter(part => part !== 'content').pop();
+
+    status(`Fetching ${name} ...`);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    openBytes(new Uint8Array(await response.arrayBuffer()), name);
+  } catch (err) {
+    console.error(err);
+    status(`Could not load cube: ${err.message}`);
+  } finally {
+    select.disabled = false;
+  }
+}
+
+select.addEventListener('change', () => loadCube(select.value));
+await loadCube(P.get('file') || select.value);
 </script></body></html>
